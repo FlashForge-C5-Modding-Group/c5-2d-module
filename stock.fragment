@@ -1,0 +1,5 @@
+# On top of Ingenic's X2600 defconfig, to match FlashForge's kernel (see
+# c5-usb-serial-modules, which found these)
+CONFIG_HIGHMEM=y
+CONFIG_LOCALVERSION="+"
+# CONFIG_LOCALVERSION_AUTO is not set

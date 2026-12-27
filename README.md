@@ -1,0 +1,81 @@
+# c5-2d-module
+
+A driver for the 2D graphics engine in the FlashForge Creator 5 / Creator 5 Pro, as
+a module for FlashForge's stock kernel. Neither the kernel nor the read-only root
+filesystem changes.
+
+The printer's Ingenic X2600 has a Vivante GC200 that nothing in the firmware uses:
+everything on the screen is drawn by the processor. With `c5_2d.ko` loaded, programs
+can hand it fills, copies, quarter turns, see-through pictures and masks (letters,
+icons) through `/dev/c5_2d`.
+
+| A whole 800x480 screen | Processor (both have 32 bit colour) | 2D engine |
+|---|---|---|
+| Picture with alpha | 9.2 ms | 3.4 ms |
+| Mask in one colour | 5.9 ms | 2.4 ms |
+| Quarter turn | 2.0 ms | 2.6 ms |
+
+The processor's times are HappyScreen's own SIMD code. The engine's are from handing
+a job over to its end, of which about 0.1 ms is the processor's, so it can do
+something else meanwhile. Tiny jobs aren't worth it: each costs a system call and an
+interrupt.
+
+## Loading
+
+```sh
+insmod c5_2d.ko
+c5_2d_test
+```
+
+`c5_2d_test` compares every kind of job with the same done by the processor, in a few
+seconds, without touching the screen. `--quick` tries one of each, `--speed` measures.
+
+The module can't be unloaded, and a new version needs a restart of the printer. The
+engine reads an endless list of commands. Once that ends it can't be started again
+before the next restart, so the driver never ends it, and its memory has to stay.
+
+## Using it
+
+See [`c5_2d.h`](c5_2d.h). A program gets buffers from `/dev/c5_2d`, maps them, and
+submits jobs that name a part of a buffer to read and one to write. The framebuffer
+is a buffer too. Programs never give addresses or commands, and a job that reaches
+outside of its buffers is refused. `/dev/c5_2d` is for root only.
+
+- Rows have to be a multiple of 16 bytes, and a surface has to start at a multiple of
+  64 bytes in its buffer.
+- Mixed colours are a few steps of 255 off from exact ones. Fills, copies and turns
+  are exact.
+- `C5_2D_IOC_WAIT` fails with `EIO` when the engine hangs. Draw with the processor
+  then: it works again after a restart.
+
+## Building
+
+On Linux (WSL2 works), with Ingenic's X2600 SDK (Linux 5.10.186) and the toolchain
+`mips-xburst2-linux-toolchain-r6.0.0` unpacked:
+
+```sh
+./build.sh /path/to/kernel/kernel-5.10 /path/to/mips-xburst2-linux-toolchain-r6.0.0
+```
+
+It writes `dist/c5_2d.ko` and `dist/c5_2d_test`, and stops if the vermagic isn't the
+stock kernel's, `5.10.186+ SMP preempt mod_unload MIPS32_R5 32BIT`. See
+[c5-usb-serial-modules](https://github.com/FlashForge-C5-Modding-Group/c5-usb-serial-modules)
+for why that is enough for it to load. This one was built with SDK
+`ingenic-linux-kernel5.10-x2600-v5.0-20251115`.
+
+## What is known of the engine
+
+- GC200, revision 0x4510, 2D only, at `0x13100000`, interrupt 28 (36 in Linux), clocks
+  `mux_g2d`, `div_g2d` and `gate_g2d`. 600 MHz from the MPLL, as Ingenic's own driver
+  sets it.
+- After an `END` it repeats the last commands instead of reading new ones, and its soft
+  reset doesn't change that. The list has to wait in a `WAIT` and a `LINK`.
+- Its clock must not be cut off while it reads.
+- Quarter turns need only `DE_ROT_ANGLE`. With the rotation flag of
+  `DE_DEST_ROTATION_CONFIG` set as well it writes outside of its target.
+- Masks (`A8`) take their colour from `DE_GLOBAL_SRC_COLOR`.
+
+## License
+
+GPL-2.0, see [LICENSE](LICENSE). `gc200.h` is MIT: its register names and values are
+from the [etnaviv](https://github.com/etnaviv) project.
