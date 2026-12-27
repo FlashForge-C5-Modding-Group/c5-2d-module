@@ -6,7 +6,7 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
-#define C5_2D_VERSION 1
+#define C5_2D_VERSION 2
 
 /* Bytes in memory, lowest address first: B G R A (as LVGL's 32 bit formats) */
 #define C5_2D_XRGB8888 0
@@ -48,13 +48,21 @@ struct c5_2d_job {
 struct c5_2d_info {
 	__u32 version;
 	__u32 screen_size; /* bytes */
+	__u32 spare_size;  /* bytes for C5_2D_SPARE_PICTURE, or 0 */
 	__u32 max_jobs;	   /* in a submission */
 	__u32 max_buffer;  /* bytes */
 };
 
-/* mmap() it at offset .buffer * page size. It goes when the file is closed. */
+/* From the framebuffer's second picture, which is set aside at the start and not
+ * shown: it takes no other memory. For one program at a time that keeps the first
+ * picture on the screen. EBUSY: another has it, ENODEV: there is none. */
+#define C5_2D_SPARE_PICTURE 1
+
+/* mmap() it at offset .buffer * page size. It goes with munmap(), and one that was
+ * never mapped when the file is closed. A program can have 64 at a time. */
 struct c5_2d_alloc {
 	__u32 size;
+	__u32 flags;
 	__u32 buffer; /* out */
 };
 

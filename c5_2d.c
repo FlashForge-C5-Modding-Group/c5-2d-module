@@ -38,14 +38,18 @@
 #define SLOTS 128
 #define MAX_JOBS 32
 #define MAX_PENDING 28 /* submissions, each has one of the engine's 29 free events */
-#define MAX_BUFFERS 8
+#define MAX_BUFFERS 64
 #define MAX_BUFFER_SIZE (4 << 20)
 #define WAIT_CYCLES 1000
 
 struct buffer {
 	void *cpu;
 	dma_addr_t dma;
-	u32 size;
+	u32 size; /* 0: there is none */
+	bool pages; /* of its own, not of the screen's second picture */
+	unsigned int mappings;
+	u32 fence; /* of the last jobs with it */
+	struct client *client;
 };
 
 struct client {
@@ -68,6 +72,8 @@ static struct engine {
 	unsigned int slots_of[MAX_PENDING];
 	bool broken;
 	wait_queue_head_t progress;
+
+	struct buffer *spare; /* who has the screen's second picture, under submit_lock */
 } engine;
 
 static bool fence_done(u32 fence)
@@ -288,9 +294,9 @@ static u32 engine_submit(const struct c5_2d_job *jobs, const struct target *targ
 	return fence;
 }
 
-static const struct buffer *find_buffer(struct client *client, u32 number, struct buffer *screen)
+static struct buffer *find_buffer(struct client *client, u32 number, struct buffer *screen)
 {
-	const struct buffer *buffer;
+	struct buffer *buffer;
 
 	if (number == C5_2D_SCREEN)
 		return screen->size ? screen : NULL;
@@ -339,6 +345,14 @@ static int check_job(const struct c5_2d_job *job, struct client *client, struct 
 	return 0;
 }
 
+static void sync(const struct buffer *buffer, dma_addr_t at, u32 length, enum dma_data_direction direction)
+{
+	if (buffer->pages)
+		dma_sync_single_for_device(engine.dev, at, length, direction);
+	else /* no memory of Linux's own, which that is for */
+		dma_cache_wback_inv((unsigned long)buffer->cpu + (at - buffer->dma), length);
+}
+
 /* the processor's cache is not the engine's: write back, and forget, what it has of these rows */
 static void sync_rows(struct client *client, const struct c5_2d_surface *s, u32 x, u32 y, u32 w, u32 h, bool written)
 {
@@ -352,11 +366,11 @@ static void sync_rows(struct client *client, const struct c5_2d_surface *s, u32 
 	buffer = &client->buffers[s->buffer - 1];
 	at = buffer->dma + s->offset + y * s->stride + x * pixel;
 	if (length * 2 > s->stride) {
-		dma_sync_single_for_device(engine.dev, at, (h - 1) * s->stride + length, direction);
+		sync(buffer, at, (h - 1) * s->stride + length, direction);
 		return;
 	}
 	for (; h; h--, at += s->stride)
-		dma_sync_single_for_device(engine.dev, at, length, direction);
+		sync(buffer, at, length, direction);
 }
 
 static void find_screen(struct buffer *screen)
@@ -366,6 +380,21 @@ static void find_screen(struct buffer *screen)
 	/* in the memory set aside for it at the start, where it stays */
 	screen->dma = info ? info->fix.smem_start : 0;
 	screen->size = info ? info->fix.smem_len : 0;
+}
+
+/* The second picture: where it is, and its size or 0 */
+static u32 find_spare(phys_addr_t *at)
+{
+	const struct fb_info *info = READ_ONCE(registered_fb[0]);
+	u32 picture;
+
+	if (!info)
+		return 0;
+	picture = info->var.yres * info->fix.line_length;
+	*at = info->fix.smem_start + picture;
+	if (!picture || info->var.yoffset || info->fix.smem_len < 2 * picture || !PAGE_ALIGNED(*at) || *at + picture > HIGHMEM_START)
+		return 0;
+	return picture & PAGE_MASK;
 }
 
 static bool room_for(unsigned int slots)
@@ -419,6 +448,11 @@ static long submit(struct client *client, struct c5_2d_submit __user *argument)
 			request.fence = engine_submit(jobs, targets, request.count);
 		mutex_unlock(&engine.submit_lock);
 	}
+	for (i = 0; i < request.count && !result; i++) {
+		find_buffer(client, jobs[i].dst.buffer, &screen)->fence = request.fence;
+		if (jobs[i].op != C5_2D_FILL)
+			find_buffer(client, jobs[i].src.buffer, &screen)->fence = request.fence;
+	}
 	mutex_unlock(&client->lock);
 	kfree(targets);
 	kfree(jobs);
@@ -427,17 +461,36 @@ static long submit(struct client *client, struct c5_2d_submit __user *argument)
 	return result;
 }
 
+/* Under the client's lock */
+static void free_buffer(struct buffer *buffer)
+{
+	/* What an engine that hangs still reads or writes can't be known: that memory is lost */
+	const int hangs = engine_wait(buffer->fence);
+
+	if (!buffer->pages) {
+		mutex_lock(&engine.submit_lock);
+		if (!hangs)
+			engine.spare = NULL;
+		mutex_unlock(&engine.submit_lock);
+	} else if (!hangs) {
+		dma_unmap_single(engine.dev, buffer->dma, buffer->size, DMA_BIDIRECTIONAL);
+		free_pages_exact(buffer->cpu, buffer->size);
+	}
+	buffer->size = 0;
+}
+
 static long allocate(struct client *client, struct c5_2d_alloc __user *argument)
 {
 	struct c5_2d_alloc request;
 	struct buffer *buffer = NULL;
+	phys_addr_t spare;
 	long result = 0;
 	u32 size;
 	int i;
 
 	if (copy_from_user(&request, argument, sizeof(request)))
 		return -EFAULT;
-	if (!request.size || request.size > MAX_BUFFER_SIZE)
+	if (!request.size || request.size > MAX_BUFFER_SIZE || request.flags & ~C5_2D_SPARE_PICTURE)
 		return -EINVAL;
 	size = PAGE_ALIGN(request.size);
 	mutex_lock(&client->lock);
@@ -448,6 +501,25 @@ static long allocate(struct client *client, struct c5_2d_alloc __user *argument)
 		result = -ENOSPC;
 		goto out;
 	}
+	if (request.flags & C5_2D_SPARE_PICTURE) {
+		if (size > find_spare(&spare)) {
+			result = -ENODEV;
+			goto out;
+		}
+		mutex_lock(&engine.submit_lock);
+		if (engine.spare)
+			result = -EBUSY;
+		else
+			engine.spare = buffer;
+		mutex_unlock(&engine.submit_lock);
+		if (result)
+			goto out;
+		buffer->pages = false;
+		buffer->cpu = phys_to_virt(spare);
+		buffer->dma = spare;
+		goto made;
+	}
+	buffer->pages = true;
 	buffer->cpu = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
 	if (!buffer->cpu) {
 		result = -ENOMEM;
@@ -459,12 +531,17 @@ static long allocate(struct client *client, struct c5_2d_alloc __user *argument)
 		result = -ENOMEM;
 		goto out;
 	}
+made:
 	buffer->size = size;
+	buffer->mappings = 0;
+	buffer->fence = READ_ONCE(engine.done);
+	buffer->client = client;
 	request.buffer = i;
-	if (copy_to_user(argument, &request, sizeof(request)))
-		result = -EFAULT; /* it goes with the file */
 out:
 	mutex_unlock(&client->lock);
+	/* not under the lock, which mmap() takes under the one a page fault needs */
+	if (!result && copy_to_user(argument, &request, sizeof(request)))
+		result = -EFAULT; /* it goes with the file */
 	return result;
 }
 
@@ -473,6 +550,7 @@ static long device_ioctl(struct file *file, unsigned int command, unsigned long 
 	struct client *client = file->private_data;
 	void __user *user = (void __user *)argument;
 	struct buffer screen;
+	phys_addr_t spare;
 	u32 fence;
 
 	switch (command) {
@@ -481,6 +559,7 @@ static long device_ioctl(struct file *file, unsigned int command, unsigned long 
 
 		find_screen(&screen);
 		info.screen_size = screen.size;
+		info.spare_size = find_spare(&spare);
 		return copy_to_user(user, &info, sizeof(info)) ? -EFAULT : 0;
 	}
 	case C5_2D_IOC_ALLOC:
@@ -497,11 +576,36 @@ static long device_ioctl(struct file *file, unsigned int command, unsigned long 
 	return -ENOTTY;
 }
 
+static void mapping_open(struct vm_area_struct *vma)
+{
+	struct buffer *buffer = vma->vm_private_data;
+
+	mutex_lock(&buffer->client->lock);
+	buffer->mappings++;
+	mutex_unlock(&buffer->client->lock);
+}
+
+static void mapping_close(struct vm_area_struct *vma)
+{
+	struct buffer *buffer = vma->vm_private_data;
+	struct client *client = buffer->client;
+
+	mutex_lock(&client->lock);
+	if (!--buffer->mappings)
+		free_buffer(buffer);
+	mutex_unlock(&client->lock);
+}
+
+static const struct vm_operations_struct mapping_operations = {
+	.open = mapping_open,
+	.close = mapping_close,
+};
+
 static int device_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct client *client = file->private_data;
 	const unsigned long size = vma->vm_end - vma->vm_start;
-	const struct buffer *buffer;
+	struct buffer *buffer;
 	int result = -EINVAL;
 
 	if (!vma->vm_pgoff || vma->vm_pgoff > MAX_BUFFERS)
@@ -509,7 +613,13 @@ static int device_mmap(struct file *file, struct vm_area_struct *vma)
 	mutex_lock(&client->lock);
 	buffer = &client->buffers[vma->vm_pgoff - 1];
 	if (buffer->size && size <= buffer->size)
-		result = remap_pfn_range(vma, vma->vm_start, virt_to_phys(buffer->cpu) >> PAGE_SHIFT, size, vma->vm_page_prot);
+		result = remap_pfn_range(vma, vma->vm_start, buffer->dma >> PAGE_SHIFT, size, vma->vm_page_prot);
+	if (!result) {
+		vma->vm_flags |= VM_DONTCOPY; /* a forked program's child has no use for it */
+		vma->vm_private_data = buffer;
+		vma->vm_ops = &mapping_operations;
+		buffer->mappings++;
+	}
 	mutex_unlock(&client->lock);
 	return result;
 }
@@ -525,23 +635,15 @@ static int device_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
-/* Mappings hold the file open, so none are left */
+/* Mappings hold the file open, so only buffers never mapped are left */
 static int device_release(struct inode *inode, struct file *file)
 {
 	struct client *client = file->private_data;
 	int i;
 
-	/* What an engine that hangs still reads or writes can't be known: that memory is lost */
-	if (!engine_wait(READ_ONCE(engine.submitted))) {
-		for (i = 0; i < MAX_BUFFERS; i++) {
-			struct buffer *buffer = &client->buffers[i];
-
-			if (!buffer->size)
-				continue;
-			dma_unmap_single(engine.dev, buffer->dma, buffer->size, DMA_BIDIRECTIONAL);
-			free_pages_exact(buffer->cpu, buffer->size);
-		}
-	}
+	for (i = 0; i < MAX_BUFFERS; i++)
+		if (client->buffers[i].size)
+			free_buffer(&client->buffers[i]);
 	kfree(client);
 	return 0;
 }

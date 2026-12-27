@@ -38,7 +38,9 @@ before the next restart, so the driver never ends it, and its memory has to stay
 
 See [`c5_2d.h`](c5_2d.h). A program gets buffers from `/dev/c5_2d`, maps them, and
 submits jobs that name a part of a buffer to read and one to write. The framebuffer
-is a buffer too. Programs never give addresses or commands, and a job that reaches
+is a buffer too. A buffer's memory goes back with `munmap()`.
+One program at a time can have the framebuffer's second, unseen picture as a buffer
+(1.5 MB that is set aside anyway). Programs never give addresses or commands, and a job that reaches
 outside of its buffers is refused. `/dev/c5_2d` is for root only.
 
 - Rows have to be a multiple of 16 bytes, and a surface has to start at a multiple of

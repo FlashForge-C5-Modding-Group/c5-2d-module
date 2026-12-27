@@ -226,6 +226,67 @@ static int try_order(void) {
   printf("order: 40 rounds of 12 groups as wanted\n");
   return 0;
 }
+static long free_pages(void) {
+  char line[200];
+  long n = -1;
+  FILE *f = fopen("/proc/meminfo", "r");
+  while (f && fgets(line, sizeof(line), f)) if (sscanf(line, "MemFree: %ld", &n) == 1) break;
+  if (f) fclose(f);
+  return n;
+}
+// buffers that come and go, also with a job still under way, give all of it back
+static int try_memory(void) {
+  const long page = sysconf(_SC_PAGESIZE), before = free_pages();
+  for (int round = 0; round < 400; round++) {
+    uint8_t *maps[8];
+    for (int i = 0; i < 8; i++) {
+      struct c5_2d_alloc alloc = {.size = 65536};
+      if (ioctl(device, C5_2D_IOC_ALLOC, &alloc)) return perror("alloc again"), 1;
+      maps[i] = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, device, alloc.buffer * page);
+      if (maps[i] == MAP_FAILED) return perror("map again"), 1;
+      struct c5_2d_job j = {.op = C5_2D_FILL, .colour = round, .alpha = 255, .w = 64, .h = 256, .dst = {.buffer = alloc.buffer, .stride = 256, .width = 64, .height = 256}};
+      struct c5_2d_submit submit = {.jobs = (uintptr_t)&j, .count = 1};
+      if (maps[i][65535] || ioctl(device, C5_2D_IOC_SUBMIT, &submit)) return printf("a new buffer is not empty, or takes no job\n"), 1;
+    }
+    for (int i = 0; i < 8; i++) munmap(maps[i], 65536);
+  }
+  const long lost = before - free_pages();
+  printf("memory: 3200 buffers came and went, %ld kB less free\n", lost);
+  return lost > 8192;  // of the 200 MB they were
+}
+// the screen's second picture: all kinds of jobs in it as well, and for one at a time
+static int try_spare(const struct c5_2d_info *info) {
+  struct c5_2d_alloc alloc = {.size = 2 * SIZE, .flags = C5_2D_SPARE_PICTURE}, second = alloc;
+  if (info->spare_size == 0) return printf("spare picture: there is none\n"), 0;
+  if (alloc.size > info->spare_size) alloc.size = second.size = info->spare_size;
+  if (ioctl(device, C5_2D_IOC_ALLOC, &alloc)) {
+    if (errno == EBUSY) return printf("spare picture: in use, not tested\n"), 0;
+    return perror("spare picture"), 1;
+  }
+  uint8_t *map = mmap(NULL, alloc.size, PROT_READ | PROT_WRITE, MAP_SHARED, device, alloc.buffer * sysconf(_SC_PAGESIZE));
+  if (map == MAP_FAILED) return perror("map spare picture"), 1;
+  if (!ioctl(device, C5_2D_IOC_ALLOC, &second) || errno != EBUSY) return printf("spare picture: given away twice\n"), 1;
+  int bad = 0;
+  for (int i = 0; i < 100 && !bad; i++) {
+    const int w = 16 * number(1, 12), h = number(1, 150), at = 64 * number(0, 8000), shift = number(0, 3);
+    if (at + w * h * 4 > (int)alloc.size) continue;
+    for (int k = 0; k < w * h; k++) ((uint32_t *)(map + at))[k] = rng(), ((uint32_t *)pixels[2])[k] = rng();
+    struct c5_2d_job j = {.op = C5_2D_COPY, .alpha = 255, .x = shift, .w = w - shift, .h = h, .dst = {.buffer = alloc.buffer, .offset = at, .stride = w * 4, .width = w, .height = h},
+                          .src = {.buffer = 2, .stride = w * 4, .width = w, .height = h}};
+    uint32_t *kept = malloc(w * h * 4);
+    memcpy(kept, map + at, w * h * 4);
+    if (run(&j, 1)) return perror("job in spare picture"), 1;
+    for (int k = 0; k < w * h; k++) {
+      const uint32_t want = k % w < shift ? kept[k] : ((uint32_t *)pixels[2])[k - shift];
+      bad |= (((uint32_t *)(map + at))[k] ^ want) & 0xffffff;
+    }
+    free(kept);
+  }
+  munmap(map, alloc.size);
+  if (ioctl(device, C5_2D_IOC_ALLOC, &second)) return perror("spare picture again"), 1;
+  printf("spare picture: %s, %u bytes\n", bad ? "WRONG" : "as wanted", info->spare_size);
+  return bad != 0;
+}
 static void speed(void) {
   static const char *names[] = {"fill", "copy", "blend", "mask", "quarter turn", "quarter turn of 60 rows"};
   for (int k = 0; k < 6; k++) {
@@ -264,7 +325,7 @@ int main(int argc, char **argv) {
   }
   if (argc > 1 && !strcmp(argv[1], "--speed")) return speed(), 0;
   if (quick) return try_all(1, 100);
-  if (try_wrong_ones() || try_all(60, 300) || try_order()) return 1;
+  if (try_wrong_ones() || try_all(60, 300) || try_order() || try_memory() || try_spare(&info)) return 1;
   printf("mixed colours are at most %d of 255 off, the screen's memory is %u bytes\n", tolerance_seen, info.screen_size);
   return 0;
 }
