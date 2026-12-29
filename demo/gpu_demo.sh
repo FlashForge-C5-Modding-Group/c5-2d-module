@@ -20,6 +20,8 @@ trap 'exit 0' INT TERM
 for q in $LOOPS; do kill -STOP "$q"; done
 kill $(pidof happyscreen) $(pidof grumpyscreen) $(pidof helix-watchdog) $(pidof helix-screen) 2>/dev/null
 sleep 1
+# The driver needs memory in one piece. After a while cached files lie in between.
+echo 3 > /proc/sys/vm/drop_caches
 
 # after Klipper, always
 nice -n 10 ./gpu_demo "$@" &
