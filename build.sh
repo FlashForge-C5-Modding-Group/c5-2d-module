@@ -6,7 +6,7 @@
 # KERNEL_SRC     kernel/kernel-5.10 of Ingenic's X2600 SDK (Linux 5.10.186)
 # TOOLCHAIN_DIR  mips-xburst2-linux-toolchain-r6.0.0 (contains bin/)
 #
-# Output: dist/c5_2d.ko, dist/c5_2d_test, dist/SHA256SUMS
+# Output: dist/c5_2d.ko, dist/c5_2d_test, dist/gpu_demo(.sh), dist/SHA256SUMS
 set -euo pipefail
 
 KSRC=$(realpath "${1:?kernel source dir}")
@@ -45,5 +45,7 @@ got=$(tr '\0' '\n' < "$OUT/modinfo.bin" | sed -n 's/^vermagic=//p')
 
 # static: it runs whatever C library the firmware has
 "${CROSS_COMPILE}gcc" -O2 -Wall -Wextra -static -s -o "$DIST/c5_2d_test" "$HERE/c5_2d_test.c" -lm
+"${CROSS_COMPILE}gcc" -O3 -march=xburst2 -Wall -Wextra -static -s -o "$DIST/gpu_demo" "$HERE/demo/gpu_demo.c" -lm
+cp "$HERE/demo/gpu_demo.sh" "$DIST/"
 "${CROSS_COMPILE}objcopy" --strip-debug "$OUT/module/c5_2d.ko" "$DIST/c5_2d.ko"
 (cd "$DIST" && sha256sum c5_2d.ko c5_2d_test | tee SHA256SUMS)

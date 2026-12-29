@@ -63,6 +63,35 @@ outside of its buffers is refused. `/dev/c5_2d` is for root only.
 - `C5_2D_IOC_WAIT` fails with `EIO` when the engine hangs. Draw with the processor
   then: it works again after a restart.
 
+## Demo
+
+[`demo/gpu_demo.c`](demo/gpu_demo.c) shows on the whole screen what the engine can do: a
+scene for each kind of job, and one with everything. Each is a short function to copy
+from. It needs nothing but this driver and the framebuffer.
+
+```sh
+./gpu_demo.sh             # tap for the next scene, x to leave
+./gpu_demo.sh 3           # only the third
+./gpu_demo.sh --compare   # times, also with the processor
+```
+
+The button at the top right has the processor draw the same, in plain C. One picture of
+800x480, turned onto the panel, on FlashForge's kernel:
+
+| Scene | 2D engine | of it the processor's | Processor alone |
+|---|---|---|---|
+| Fills | 10.9 ms | 7.6 ms | 18.0 ms |
+| See-through pictures | 11.5 ms | 3.7 ms | 45.2 ms |
+| Zoom | 6.7 ms | 1.4 ms | 27.2 ms |
+| Turning | 6.1 ms | 2.8 ms | 20.1 ms |
+| Masks | 6.0 ms | 2.3 ms | 23.5 ms |
+| Camera video | 8.6 ms | 0.6 ms | 37.8 ms |
+| Feedback | 11.6 ms | 1.2 ms | 42.9 ms |
+| Everything | 9.3 ms | 3.6 ms | 36.7 ms |
+
+`gpu_demo.sh` holds the touchscreen's program meanwhile and brings it back, and doesn't
+run during a print.
+
 ## Building
 
 On Linux (WSL2 works), with Ingenic's X2600 SDK (Linux 5.10.186) and the toolchain
