@@ -8,6 +8,7 @@
 #include "c5_2d.h"
 
 #include <errno.h>
+#include <math.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <stdint.h>
@@ -43,7 +44,7 @@ static int run(struct c5_2d_job *jobs, int count) {
   if (ioctl(device, C5_2D_IOC_SUBMIT, &submit)) return -errno;
   return ioctl(device, C5_2D_IOC_WAIT, &submit.fence) ? -errno : 0;
 }
-static int pixel_size(uint32_t format) { return format == C5_2D_A8 ? 1 : format == C5_2D_RGB565 ? 2 : 4; }
+static int pixel_size(uint32_t format) { return format == C5_2D_A8 ? 1 : format <= C5_2D_ARGB8888 ? 4 : 2; }
 
 static uint32_t read_pixel(const struct c5_2d_surface *s, const uint8_t *base, int x, int y) {
   const uint8_t *at = base + s->offset + y * s->stride + x * pixel_size(s->format);
@@ -59,13 +60,29 @@ static void write_pixel(const struct c5_2d_surface *s, uint8_t *base, int x, int
   if (s->format == C5_2D_RGB565) *(uint16_t *)at = (c >> 19 & 31) << 11 | (c >> 10 & 63) << 5 | (c >> 3 & 31);
   else *(uint32_t *)at = c;
 }
-static void by_hand(const struct c5_2d_job *j, uint8_t *base) {
+// the nearest of so many, corners on corners. The chip counts another way to make smaller
+static int nearest(int at, int from, int to) {
+  if (to == 1) return from / 2;
+  if (from <= to) return (at * (from - 1) + (to - 2) / 2) / (to - 1);
+  return (int)(((int64_t)at * (((int64_t)(from - 1) << 16) / (to - 1)) + 32767) >> 16);
+}
+// whether one lies between two as good as exactly: the chip takes either
+static int has_ties(int from, int to) {
+  for (int i = 1; i < to - 1; i++) {
+    const double at = (double)i * (from - 1) / (to - 1);
+    if (fabs(at - floor(at) - 0.5) < 0.01) return 1;
+  }
+  return 0;
+}
+static void by_hand_from(const struct c5_2d_job *j, uint8_t *base, int src_w, int src_h) {
+  const int across = j->turn & 1, w = across ? src_h : src_w, h = across ? src_w : src_h;  // once turned
   for (int y = 0; y < j->h; y++) {
     for (int x = 0; x < j->w; x++) {
-      int sx = x, sy = y;
-      if (j->turn == C5_2D_TURN_90) sx = y, sy = j->w - 1 - x;
-      if (j->turn == C5_2D_TURN_180) sx = j->w - 1 - x, sy = j->h - 1 - y;
-      if (j->turn == C5_2D_TURN_270) sx = j->h - 1 - y, sy = x;
+      const int tx = nearest(x, w, j->w), ty = nearest(y, h, j->h);
+      int sx = tx, sy = ty;
+      if (j->turn == C5_2D_TURN_90) sx = ty, sy = w - 1 - tx;
+      if (j->turn == C5_2D_TURN_180) sx = w - 1 - tx, sy = h - 1 - ty;
+      if (j->turn == C5_2D_TURN_270) sx = h - 1 - ty, sy = tx;
       uint32_t c = 0xff000000 | j->colour;
       if (j->op != C5_2D_FILL) {
         const uint32_t s = read_pixel(&j->src, pixels[j->src.buffer], j->src_x + sx, j->src_y + sy);
@@ -81,10 +98,72 @@ static void by_hand(const struct c5_2d_job *j, uint8_t *base) {
     }
   }
 }
+static void by_hand(const struct c5_2d_job *j, uint8_t *base) {
+  const int across = j->turn & 1;
+  by_hand_from(j, base, across ? j->h : j->w, across ? j->w : j->h);
+}
+// C5_2D_SMOOTH: across, then down, each pixel a mix of up to 9
+static void mix(const double *from, int step, int count, double ratio, int at, double *to) {
+  const double middle = (at + 0.5) * ratio - 0.5, reach = ratio > 1 ? ratio : 1;
+  double sum = 0;
+  to[0] = to[1] = to[2] = to[3] = 0;
+  // the 9 around it, the farther half of a pixel counted from where the chip starts
+  for (int i = (int)floor(middle + 0.5) - 4; i <= (int)floor(middle + 0.5) + 4; i++) {
+    const double weight = reach - fabs(i - middle);
+    if (weight <= 0) continue;
+    const double *pixel = from + (i < 0 ? 0 : i >= count ? count - 1 : i) * step;
+    sum += weight;
+    for (int c = 0; c < 4; c++) to[c] += weight * pixel[c];
+  }
+  for (int c = 0; c < 4; c++) to[c] /= sum;
+}
+static double within(double v, double from, double to) { return v < from ? from : v > to ? to : v; }
+// a pixel of video, already limited to its range, to blue, green and red
+static void colours(double *p) {
+  const double l = 298 * (p[0] - 16), u = p[1] - 128, v = p[2] - 128;
+  p[0] = within((l + 519 * u) / 256, 0, 255), p[1] = within((l - 101 * u - 209 * v) / 256, 0, 255);
+  p[2] = within((l + 410 * v) / 256, 0, 255);
+}
+static void smooth_by_hand(const struct c5_2d_scale *s, uint8_t *base) {
+  const struct c5_2d_job *j = &s->job;
+  const int video = j->src.format >= C5_2D_YUYV;
+  double *from = malloc(s->src_w * s->src_h * 32), *between = malloc(j->w * s->src_h * 32), out[4];
+  for (int y = 0; y < s->src_h; y++) {
+    for (int x = 0; x < s->src_w; x++) {
+      double *to = from + (y * s->src_w + x) * 4;
+      if (video) {
+        const uint8_t *two = pixels[j->src.buffer] + j->src.offset + (j->src_y + y) * j->src.stride + (j->src_x + x) / 2 * 4;
+        const int uyvy = j->src.format == C5_2D_UYVY;
+        to[0] = within(two[(x & 1) * 2 + uyvy], 16, 235), to[3] = 255;
+        to[1] = within(two[1 - uyvy], 16, 240), to[2] = within(two[3 - uyvy], 16, 240);
+        colours(to);
+      } else {
+        const uint32_t p = read_pixel(&j->src, pixels[j->src.buffer], j->src_x + x, j->src_y + y);
+        for (int c = 0; c < 4; c++) to[c] = p >> c * 8 & 255;
+      }
+    }
+  }
+  for (int y = 0; y < s->src_h; y++)
+    for (int x = 0; x < j->w; x++) mix(from + y * s->src_w * 4, 4, s->src_w, (double)s->src_w / j->w, x, between + (y * j->w + x) * 4);
+  for (int y = 0; y < j->h; y++) {
+    for (int x = 0; x < j->w; x++) {
+      uint32_t p = 0;
+      mix(between + x * 4, j->w * 4, s->src_h, (double)s->src_h / j->h, y, out);
+      for (int c = 0; c < 4; c++) p |= (uint32_t)(within(out[c], 0, 255) + 0.5) << c * 8;
+      write_pixel(&j->dst, base, j->x + x, j->y + y, p);
+    }
+  }
+  free(from);
+  free(between);
+}
 // 0 when all of the buffer is as wanted: exact, or within a few steps where colours were mixed
+static int compare_within(const struct c5_2d_job *j, const char *name, int allowed);
 static int compare(const struct c5_2d_job *j, const char *name) {
+  return compare_within(j, name, j->op < C5_2D_BLEND ? 0 : j->dst.format == C5_2D_RGB565 ? 9 : 4);
+}
+static int compare_within(const struct c5_2d_job *j, const char *name, int allowed) {
   const uint8_t *got = pixels[j->dst.buffer];
-  const int mixed = j->op >= C5_2D_BLEND, small = j->dst.format == C5_2D_RGB565, allowed = mixed ? (small ? 9 : 4) : 0;
+  const int mixed = allowed > 0, small = j->dst.format == C5_2D_RGB565;
   for (int i = 0; i < SIZE; i += 4) {
     if (*(const uint32_t *)(got + i) == *(const uint32_t *)(wanted + i)) continue;
     const long rel = (long)i - j->dst.offset;
@@ -156,6 +235,56 @@ static int try_all(int times, int most) {
   }
   return 0;
 }
+static void fill_random(int plain, int video) {
+  for (int k = 0; k < SIZE / 4; k++) {
+    ((uint32_t *)pixels[1])[k] = rng();
+    ((uint32_t *)pixels[2])[k] = rng();
+  }
+  // one colour has to stay that, whatever is mixed
+  const uint32_t half = rng() & 0xffff, colour = video ? half * 0x10001 : rng();  // of video two pixels
+  if (plain) for (int k = 0; k < SIZE / 4; k++) ((uint32_t *)pixels[2])[k] = colour;
+}
+static int run_scale(struct c5_2d_scale *s) {
+  if (ioctl(device, C5_2D_IOC_SCALE, s)) return -errno;
+  return ioctl(device, C5_2D_IOC_WAIT, &s->fence) ? -errno : 0;
+}
+static int try_scaling(int times, int most) {
+  static const char *names[] = {"scaled copy", "scaled blend", "scaled mask", "smooth", "smooth video"};
+  for (int kind = 0; kind < 5; kind++) {
+    const int smooth = kind >= 3, video = kind == 4;
+    tolerance_seen = 0;
+    for (int i = 0; i < times; i++) {
+      struct c5_2d_scale s = {.job = any_job(smooth ? C5_2D_COPY : C5_2D_COPY + kind, most), .flags = smooth ? C5_2D_SMOOTH : 0};
+      struct c5_2d_job *j = &s.job;
+      if (i % 8 == 3) j->w = 1;
+      if (i % 8 == 5) j->h = 1;
+      if (smooth) j->turn = 0;
+      const int along_w = j->turn & 1 ? j->h : j->w, along_h = j->turn & 1 ? j->w : j->h;
+      do s.src_w = i % 8 == 1 ? along_w : number(1, i % 3 ? 100 : 380); while (has_ties(s.src_w, along_w));
+      do s.src_h = i % 8 == 2 ? along_h : number(1, i % 3 ? 100 : 380); while (has_ties(s.src_h, along_h));
+      j->src = surface(2, video ? (i & 1 ? C5_2D_YUYV : C5_2D_UYVY) : j->src.format, (s.src_w + number(0, 40) + video) & ~video, s.src_h + number(0, 40));
+      j->src_x = number(0, j->src.width - s.src_w) & ~video, j->src_y = number(0, j->src.height - s.src_h);
+      const int plain = smooth && i % 4 == 0;
+      fill_random(plain, video);
+      memcpy(wanted, pixels[1], SIZE);
+      smooth ? smooth_by_hand(&s, wanted) : by_hand_from(j, wanted, s.src_w, s.src_h);
+      const int error = run_scale(&s);
+      if (error) return printf("%s: %s\n", names[kind], strerror(-error)), 1;
+      // it places them in steps of 1/32, which between black and white is 8 each way.
+      // Much smaller, one of its 9 pixels may be the next one instead
+      const int much = s.src_w > 4 * j->w || s.src_h > 4 * j->h, allowed = (plain ? 3 : much ? 50 : 20) + (j->dst.format == C5_2D_RGB565 ? 9 : 0);
+      if (smooth ? compare_within(j, names[kind], allowed) : compare(j, names[kind]))
+        return printf("  from %ux%u\n", s.src_w, s.src_h), 1;
+    }
+    if (times > 1) printf("%s: %d jobs as wanted, at most %d of 255 off\n", names[kind], times, tolerance_seen);
+  }
+  return 0;
+}
+static int refused_scale(const char *what, struct c5_2d_scale s) {
+  if (run_scale(&s) == -EINVAL) return 0;
+  printf("not refused, scaled: %s\n", what);
+  return 1;
+}
 static int refused(const char *what, struct c5_2d_job j) {
   if (run(&j, 1) == -EINVAL) return 0;
   printf("not refused: %s\n", what);
@@ -188,6 +317,25 @@ static int try_wrong_ones(void) {
   WRONG(j.op = 9);
   WRONG(j.turn = 4);
   WRONG(j.alpha = 256);
+  WRONG((j.src.format = C5_2D_YUYV, j.src.stride = W * 2));
+  WRONG(j.src.format = 6);
+  const struct c5_2d_scale fine = {.job = ok, .src_w = 30, .src_h = 40};
+  struct c5_2d_scale s;
+#define WRONG_SCALE(change) (s = fine, change, bad |= refused_scale(#change, s))
+  WRONG_SCALE(s.job.src_x = W - 29);
+  WRONG_SCALE(s.job.src_y = H - 39);
+  WRONG_SCALE((s.job.turn = C5_2D_TURN_90, s.job.src_y = H - 39));
+  WRONG_SCALE(s.job.x = W - 9);
+  WRONG_SCALE(s.src_w = 0);
+  WRONG_SCALE(s.src_h = 0);
+  WRONG_SCALE(s.src_w = 65535);
+  WRONG_SCALE(s.flags = 2);
+  WRONG_SCALE(s.job.op = C5_2D_FILL);
+  WRONG_SCALE((s.job.src.format = C5_2D_YUYV, s.job.src.stride = W * 2));
+  WRONG_SCALE((s.flags = C5_2D_SMOOTH, s.job.turn = C5_2D_TURN_180));
+  WRONG_SCALE((s.flags = C5_2D_SMOOTH, s.job.op = C5_2D_BLEND, s.job.src.format = C5_2D_ARGB8888));
+  WRONG_SCALE((s.flags = C5_2D_SMOOTH, s.job.src.format = C5_2D_YUYV, s.job.src.stride = W * 2, s.job.src_x = 1));
+  WRONG_SCALE((s.flags = C5_2D_SMOOTH, s.src_h = 60000));
   struct c5_2d_submit submit = {.jobs = 16, .count = 1};
   if (!ioctl(device, C5_2D_IOC_SUBMIT, &submit) || errno != EFAULT) bad = printf("not refused: jobs from nowhere\n");
   submit.count = 33;
@@ -225,6 +373,39 @@ static int try_order(void) {
   }
   printf("order: 40 rounds of 12 groups as wanted\n");
   return 0;
+}
+// the processor may go on right beside a job, in other 64 bytes: neither gets in the way of the other
+static int try_beside(int rounds) {
+  uint32_t *to = (uint32_t *)pixels[1], *from = (uint32_t *)pixels[2];
+  uint32_t sum = 0;
+  int wrong = 0;
+  for (int round = 0; round < rounds; round++) {
+    int stale = 0;
+    const int x1 = 16 * number(1, 20), x2 = x1 + 16 * number(1, 28), y1 = number(1, 100), y2 = y1 + number(1, 300);
+    for (int k = 0; k < W * H; k++) from[k] = rng() & 0xffffff, to[k] = round;
+    struct c5_2d_job j = {.op = C5_2D_COPY, .alpha = 255, .x = x1, .y = y1, .w = x2 - x1, .h = y2 - y1, .src_x = x1, .src_y = y1,
+                          .dst = {.buffer = 1, .stride = W * 4, .width = W, .height = H}, .src = {.buffer = 2, .stride = W * 4, .width = W, .height = H}};
+    struct c5_2d_submit submit = {.jobs = (uintptr_t)&j, .count = 1};
+    if (ioctl(device, C5_2D_IOC_SUBMIT, &submit)) return perror("submit"), 1;
+    for (int y = 0; y < H; y++) {
+      const int beside = y >= y1 && y < y2;
+      for (int x = beside ? x1 - 16 : 0; x < (beside ? x1 : W); x++) sum += to[y * W + x], to[y * W + x] = y;
+      for (int x = x2; beside && x < x2 + 16; x++) sum += to[y * W + x], to[y * W + x] = y;
+    }
+    if (ioctl(device, C5_2D_IOC_WAIT, &submit.fence)) return perror("wait"), 1;
+    for (int y = 0; y < H; y++) {
+      for (int x = 0; x < W; x++) {
+        const int beside = y >= y1 && y < y2, inside = beside && x >= x1 && x < x2, mine = !beside || (x >= x1 - 16 && x < x2 + 16);
+        const uint32_t want = inside ? from[y * W + x] : mine ? (uint32_t)y : (uint32_t)round;
+        if (((to[y * W + x] ^ want) & 0xffffff) && !stale++)
+          printf("beside: %08x for %08x at %d,%d of %d to %d,%d to %d in round %d\n", to[y * W + x], want, x, y, x1, x2, y1, y2, round);
+      }
+    }
+    wrong += stale > 0;
+  }
+  // the sum is there for the reading not to be left out
+  printf("beside a job: %d of %d rounds as wanted (%08x)\n", rounds - wrong, rounds, sum);
+  return wrong > 0;
 }
 static long free_pages(void) {
   char line[200];
@@ -306,6 +487,22 @@ static void speed(void) {
     }
     printf("%-24s %6.2f ms, %.2f of them the processor's\n", names[k], (now() - start) / 50, submitting / 50);
   }
+  for (int k = 0; k < 4; k++) {
+    static const char *scaled[] = {"320x200 enlarged", "320x200 smoothly", "video 640x360", "video 1280x720"};
+    static const int from[][2] = {{320, 200}, {320, 200}, {640, 360}, {1280, 720}};
+    struct c5_2d_scale s = {.src_w = from[k][0], .src_h = from[k][1], .flags = k ? C5_2D_SMOOTH : 0};
+    s.job = (struct c5_2d_job){.op = C5_2D_COPY, .alpha = 255, .w = W, .h = H, .dst = {.buffer = 1, .stride = W * 4, .width = W, .height = H},
+                               .src = {.buffer = 2, .stride = from[k][0] * (k > 1 ? 2 : 4), .width = from[k][0], .height = from[k][1], .format = k > 1 ? C5_2D_YUYV : 0}};
+    if (k == 3) s.job.src.buffer = 3;
+    double start = now(), submitting = 0;
+    for (int i = 0; i < 50; i++) {
+      const double a = now();
+      if (ioctl(device, C5_2D_IOC_SCALE, &s)) return perror(scaled[k]);
+      submitting += now() - a;
+      ioctl(device, C5_2D_IOC_WAIT, &s.fence);
+    }
+    printf("%-24s %6.2f ms, %.2f of them the processor's\n", scaled[k], (now() - start) / 50, submitting / 50);
+  }
 }
 
 int main(int argc, char **argv) {
@@ -323,9 +520,15 @@ int main(int argc, char **argv) {
     pixels[i] = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, device, alloc.buffer * sysconf(_SC_PAGESIZE));
     if (pixels[i] == MAP_FAILED) return perror("mmap"), 1;
   }
-  if (argc > 1 && !strcmp(argv[1], "--speed")) return speed(), 0;
-  if (quick) return try_all(1, 100);
-  if (try_wrong_ones() || try_all(60, 300) || try_order() || try_memory() || try_spare(&info)) return 1;
+  if (argc > 1 && !strcmp(argv[1], "--speed")) {
+    struct c5_2d_alloc alloc = {.size = 1280 * 720 * 2};  // number 3, for a video
+    if (ioctl(device, C5_2D_IOC_ALLOC, &alloc)) return perror("alloc"), 1;
+    return speed(), 0;
+  }
+  if (argc > 1 && !strcmp(argv[1], "--beside")) return try_beside(1500);
+  if (quick) return try_all(1, 100) || try_scaling(1, 100);
+  if (try_wrong_ones() || try_all(60, 300)) return 1;
   printf("mixed colours are at most %d of 255 off, the screen's memory is %u bytes\n", tolerance_seen, info.screen_size);
+  if (try_scaling(80, 300) || try_order() || try_beside(300) || try_memory() || try_spare(&info)) return 1;
   return 0;
 }

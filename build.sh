@@ -44,6 +44,6 @@ got=$(tr '\0' '\n' < "$OUT/modinfo.bin" | sed -n 's/^vermagic=//p')
 [ "$got" = "$VERMAGIC" ] || die "vermagic '$got', want '$VERMAGIC'"
 
 # static: it runs whatever C library the firmware has
-"${CROSS_COMPILE}gcc" -O2 -Wall -Wextra -static -s -o "$DIST/c5_2d_test" "$HERE/c5_2d_test.c"
+"${CROSS_COMPILE}gcc" -O2 -Wall -Wextra -static -s -o "$DIST/c5_2d_test" "$HERE/c5_2d_test.c" -lm
 "${CROSS_COMPILE}objcopy" --strip-debug "$OUT/module/c5_2d.ko" "$DIST/c5_2d.ko"
 (cd "$DIST" && sha256sum c5_2d.ko c5_2d_test | tee SHA256SUMS)

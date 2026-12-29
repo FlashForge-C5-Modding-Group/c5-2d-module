@@ -6,14 +6,18 @@ filesystem changes.
 
 The printer's Ingenic X2600 has a Vivante GC200 that nothing in the firmware uses:
 everything on the screen is drawn by the processor. With `c5_2d.ko` loaded, programs
-can hand it fills, copies, quarter turns, see-through pictures and masks (letters,
-icons) through `/dev/c5_2d`.
+can hand it fills, copies, quarter turns, see-through pictures, masks (letters, icons),
+pictures to make larger or smaller, and video through `/dev/c5_2d`.
 
 | A whole 800x480 screen | Processor (both have 32 bit colour) | 2D engine |
 |---|---|---|
 | Picture with alpha | 9.2 ms | 3.4 ms |
 | Mask in one colour | 5.9 ms | 2.4 ms |
 | Quarter turn | 2.0 ms | 2.6 ms |
+| 320x200 enlarged to it | not measured | 1.7 ms |
+| 320x200 enlarged smoothly | not measured | 6.0 ms |
+| Video of 640x360 (YUYV) to it | not measured | 7.6 ms |
+| Video of 1280x720 (YUYV) to it | not measured | 13.2 ms |
 
 The processor's times are HappyScreen's own SIMD code. The engine's are from handing
 a job over to its end, of which about 0.1 ms is the processor's, so it can do
@@ -45,6 +49,15 @@ outside of its buffers is refused. `/dev/c5_2d` is for root only.
 
 - Rows have to be a multiple of 16 bytes, and a surface has to start at a multiple of
   64 bytes in its buffer.
+- `C5_2D_IOC_SCALE` makes a part of a picture larger or smaller. The quick way takes the
+  nearest pixel, and can blend, mask and turn at once. `C5_2D_SMOOTH` mixes pixels. That
+  is only for copies that aren't turned, and the one way to read video. Drivers from
+  before it say `ENOTTY`.
+- Video is YUYV or UYVY, as BT.601 has it, with black at 16 and white at 235. Pictures
+  from a JPEG use 0 to 255, so they get a bit more contrast than they should.
+- The processor reads ahead in its cache, so after a job it could show old pixels at the
+  edge of it, about once in 500 jobs when it drew right beside them. `C5_2D_IOC_WAIT` now
+  makes it forget those. Read a job's pixels only after a wait for it.
 - Mixed colours are a few steps of 255 off from exact ones. Fills, copies and turns
   are exact.
 - `C5_2D_IOC_WAIT` fails with `EIO` when the engine hangs. Draw with the processor
@@ -76,6 +89,14 @@ for why that is enough for it to load. This one was built with SDK
 - Quarter turns need only `DE_ROT_ANGLE`. With the rotation flag of
   `DE_DEST_ROTATION_CONFIG` set as well it writes outside of its target.
 - Masks (`A8`) take their colour from `DE_GLOBAL_SRC_COLOR`.
+- `STRETCH_BLT` works out how much to enlarge from `DE_SRC_SIZE`, which has to be the size
+  of the part to read, and the rectangle to draw. Only to make something smaller it goes
+  by `DE_STRETCH_FACTOR_LOW` and `_HIGH`.
+- The filter (`DE_VR_CONFIG`) mixes 9 pixels, across or down. The mode for both at once only
+  goes across, so the driver goes twice, by way of 256 kB of its own. It doesn't blend.
+- Only the filter reads YUYV and UYVY, anything else makes black of them. Video with its
+  colours in a plane of their own (NV12, NV16, YV12) comes out wrong: the colours aren't
+  read.
 
 ## License
 
