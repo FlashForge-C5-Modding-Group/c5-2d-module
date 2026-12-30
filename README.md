@@ -7,7 +7,8 @@ filesystem changes.
 The printer's Ingenic X2600 has a Vivante GC200 that nothing in the firmware uses:
 everything on the screen is drawn by the processor. With `c5_2d.ko` loaded, programs
 can hand it fills, copies, quarter turns, see-through pictures, masks (letters, icons),
-pictures to make larger or smaller, and video through `/dev/c5_2d`.
+pictures to make larger or smaller, light and shadow, lines, pictures of 256 colours, and
+video through `/dev/c5_2d`.
 
 | A whole 800x480 screen | Processor (both have 32 bit colour) | 2D engine |
 |---|---|---|
@@ -53,6 +54,13 @@ outside of its buffers is refused. `/dev/c5_2d` is for root only.
   nearest pixel, and can blend, mask and turn at once. `C5_2D_SMOOTH` mixes pixels. That
   is only for copies that aren't turned, and the one way to read video. Drivers from
   before it say `ENOTTY`.
+- What else a job can do: `C5_2D_ADD`, `_SOFT_ADD` and `_MULTIPLY` mix with light instead of
+  covering, `C5_2D_KEYED` leaves out one colour, `C5_2D_TINT` and `C5_2D_INVERT` need no
+  source, and `C5_2D_LINE` draws one. `C5_2D_MIRROR_X` and `_Y` go with any turn. Drivers from
+  before them say `EINVAL`.
+- `C5_2D_INDEX8` pictures have a byte a pixel, each a number in the 256 colours of
+  `C5_2D_IOC_PALETTE`. New colours need no new picture. Every job can read them, other than
+  smooth ones.
 - Video is YUYV or UYVY, as BT.601 has it, with black at 16 and white at 235. Pictures
   from a JPEG use 0 to 255, so they get a bit more contrast than they should.
 - The processor reads ahead in its cache, so after a job it could show old pixels at the
@@ -80,14 +88,19 @@ The button at the top right has the processor draw the same, in plain C. One pic
 
 | Scene | 2D engine | of it the processor's | Processor alone |
 |---|---|---|---|
-| Fills | 10.9 ms | 7.6 ms | 18.0 ms |
-| See-through pictures | 11.5 ms | 3.7 ms | 45.2 ms |
-| Zoom | 6.7 ms | 1.4 ms | 27.2 ms |
-| Turning | 6.1 ms | 2.8 ms | 20.1 ms |
-| Masks | 6.0 ms | 2.3 ms | 23.5 ms |
-| Camera video | 8.6 ms | 0.6 ms | 37.8 ms |
-| Feedback | 11.6 ms | 1.2 ms | 42.9 ms |
-| Everything | 9.3 ms | 3.6 ms | 36.7 ms |
+| Fills | 4.9 ms | 1.9 ms | 17.8 ms |
+| Lines | 7.4 ms | 3.8 ms | 17.5 ms |
+| See-through pictures | 9.7 ms | 0.6 ms | 50.7 ms |
+| Light | 10.5 ms | 4.2 ms | 63.0 ms |
+| Zoom | 6.6 ms | 1.3 ms | 28.2 ms |
+| Turning | 6.0 ms | 2.8 ms | 20.1 ms |
+| Mirrors | 5.5 ms | 1.1 ms | 22.2 ms |
+| Masks | 6.1 ms | 2.3 ms | 24.2 ms |
+| 256 colours | 4.8 ms | 0.8 ms | 21.6 ms |
+| Sprites | 8.1 ms | 3.7 ms | 42.9 ms |
+| Camera video | 8.5 ms | 0.5 ms | 40.9 ms |
+| Feedback | 11.4 ms | 1.0 ms | 45.2 ms |
+| Everything | 10.4 ms | 6.0 ms | 47.2 ms |
 
 `gpu_demo.sh` holds the touchscreen's program meanwhile and brings it back, and doesn't
 run during a print.
@@ -119,7 +132,8 @@ for why that is enough for it to load. This one was built with SDK
   its clock, not with the memory.
 - Rectangles can follow each other without waiting, also on top of each other. Before a
   job with another `DE_ROT_ANGLE` it has to finish: it takes the new angle for what it is
-  still drawing.
+  still drawing. The same before a job that reads its target, in a line of 64 bytes that a
+  fill or a copy has only written a part of: it takes the rest of that line for read.
 - Quarter turns are faster in upright stripes of 16 pixels.
 - Quarter turns need only `DE_ROT_ANGLE`. With the rotation flag of
   `DE_DEST_ROTATION_CONFIG` set as well it writes outside of its target.
@@ -129,6 +143,14 @@ for why that is enough for it to load. This one was built with SDK
   by `DE_STRETCH_FACTOR_LOW` and `_HIGH`.
 - The filter (`DE_VR_CONFIG`) mixes 9 pixels, across or down. The mode for both at once only
   goes across, so the driver goes twice, by way of 256 kB of its own. It doesn't blend.
+- Mirroring is `DE_CONFIG`, 0x11 and 0x21. The mirror bits of `DE_ROT_ANGLE` do nothing.
+- A line is a `DE_DEST_CONFIG_LINE` from the first to the second corner of a rectangle,
+  without its last pixel, in `DE_SRC_COLOR_BG` with a monochrome source.
+- The palette is at 0x3400, 0xAARRGGBB. `DE_SRC_COLOR_BG` to `DE_SRC_COLOR_KEY_HIGH` is what
+  is left out, with a palette the pixel's number in the highest byte. `DE_ROP` has to be
+  0x30aacc for that, or it is drawn anyway.
+- Tiled pictures and dithering to 16 bits do nothing here. 8x8 patterns and 1 bit pictures
+  did not come out right yet.
 - Only the filter reads YUYV and UYVY, anything else makes black of them. Video with its
   colours in a plane of their own (NV12, NV16, YV12) comes out wrong: the colours aren't
   read.
