@@ -11,9 +11,9 @@ pictures to make larger or smaller, and video through `/dev/c5_2d`.
 
 | A whole 800x480 screen | Processor (both have 32 bit colour) | 2D engine |
 |---|---|---|
-| Picture with alpha | 9.2 ms | 3.4 ms |
-| Mask in one colour | 5.9 ms | 2.4 ms |
-| Quarter turn | 2.0 ms | 2.6 ms |
+| Picture with alpha | 9.2 ms | 3.2 ms |
+| Mask in one colour | 5.9 ms | 2.1 ms |
+| Quarter turn | 2.0 ms | 2.1 ms |
 | 320x200 enlarged to it | not measured | 1.7 ms |
 | 320x200 enlarged smoothly | not measured | 6.0 ms |
 | Video of 640x360 (YUYV) to it | not measured | 7.6 ms |
@@ -21,8 +21,8 @@ pictures to make larger or smaller, and video through `/dev/c5_2d`.
 
 The processor's times are HappyScreen's own SIMD code. The engine's are from handing
 a job over to its end, of which about 0.1 ms is the processor's, so it can do
-something else meanwhile. Tiny jobs aren't worth it: each costs a system call and an
-interrupt.
+something else meanwhile. Hand over small jobs together, up to 32 at a time: they share
+one system call and one interrupt. 320 fills of 16x16 take 1.1 ms that way.
 
 ## Loading
 
@@ -115,6 +115,12 @@ for why that is enough for it to load. This one was built with SDK
 - After an `END` it repeats the last commands instead of reading new ones, and its soft
   reset doesn't change that. The list has to wait in a `WAIT` and a `LINK`.
 - Its clock must not be cut off while it reads.
+- It draws about 230 million pixels a second, in 16 and in 32 bit colour. That goes with
+  its clock, not with the memory.
+- Rectangles can follow each other without waiting, also on top of each other. Before a
+  job with another `DE_ROT_ANGLE` it has to finish: it takes the new angle for what it is
+  still drawing.
+- Quarter turns are faster in upright stripes of 16 pixels.
 - Quarter turns need only `DE_ROT_ANGLE`. With the rotation flag of
   `DE_DEST_ROTATION_CONFIG` set as well it writes outside of its target.
 - Masks (`A8`) take their colour from `DE_GLOBAL_SRC_COLOR`.

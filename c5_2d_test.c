@@ -374,6 +374,37 @@ static int try_order(void) {
   printf("order: 40 rounds of 12 groups as wanted\n");
   return 0;
 }
+// all kinds in one go, on two surfaces and with turns: what one leaves set must not reach the next
+static int try_mixed(void) {
+  struct c5_2d_job jobs[32];
+  for (int round = 0; round < 150; round++) {
+    const int count = number(2, 32);
+    fill_random(0, 0);
+    memcpy(wanted, pixels[1], SIZE);
+    for (int k = 0; k < W * 200; k++) pixels[2][W * 200 * 4 + k] = rng() & 1 ? 255 : 0;  // a mask that is all or nothing
+    for (int k = 0; k < W * 200; k++) ((uint32_t *)pixels[2])[k] |= rng() & 1 ? 0xff000000 : 0, ((uint32_t *)pixels[2])[k] &= rng() & 1 ? 0xffffffff : 0xffffff;
+    for (int k = 0; k < W * 200; k++) if (((uint32_t *)pixels[2])[k] >> 24 != 255) ((uint32_t *)pixels[2])[k] &= 0xffffff;
+    for (int i = 0; i < count; i++) {
+      const int second = rng() % 4 == 0, across = rng() % 3 == 0, op = rng() % 4;
+      struct c5_2d_job *j = &jobs[i];
+      *j = (struct c5_2d_job){.op = op, .colour = rng() & 0xffffff, .alpha = 255, .w = number(1, 180), .h = number(1, 180),
+                              .dst = {.buffer = 1, .offset = second ? 240 * W * 4 : 0, .stride = W * 4, .width = second ? 400 : W, .height = 240},
+                              .src = {.buffer = 2, .stride = W * 4, .width = W, .height = 200, .format = op == C5_2D_BLEND ? C5_2D_ARGB8888 : 0}};
+      if (op == C5_2D_MASK) j->src.offset = W * 200 * 4, j->src.stride = W, j->src.format = C5_2D_A8;
+      if (op != C5_2D_FILL) j->turn = across ? 1 + rng() % 3 : 0;
+      j->x = number(0, j->dst.width - j->w), j->y = number(0, 240 - j->h);
+      j->src_x = number(0, W - 180), j->src_y = number(0, 20);
+      by_hand(j, wanted);
+    }
+    if (run(jobs, count)) return perror("mixed"), 1;
+    for (int i = 0; i < SIZE; i += 4) {
+      if ((*(uint32_t *)(pixels[1] + i) ^ *(uint32_t *)(wanted + i)) & 0xffffff)
+        return printf("mixed: %08x for %08x at %d,%d in round %d of %d jobs\n", *(uint32_t *)(pixels[1] + i), *(uint32_t *)(wanted + i), i / 4 % W, i / 4 / W, round, count), 1;
+    }
+  }
+  printf("mixed: 150 groups of all kinds as wanted\n");
+  return 0;
+}
 // the processor may go on right beside a job, in other 64 bytes: neither gets in the way of the other
 static int try_beside(int rounds) {
   uint32_t *to = (uint32_t *)pixels[1], *from = (uint32_t *)pixels[2];
@@ -487,6 +518,27 @@ static void speed(void) {
     }
     printf("%-24s %6.2f ms, %.2f of them the processor's\n", names[k], (now() - start) / 50, submitting / 50);
   }
+  for (int k = 0; k < 3; k++) {
+    static const char *many[] = {"320 fills of 16x16", "320 fills of 8x120", "320 letters of 12x26"};
+    static const int size[][2] = {{16, 16}, {8, 120}, {12, 26}};
+    static struct c5_2d_job jobs[320];
+    for (int i = 0; i < 320; i++) {
+      jobs[i] = (struct c5_2d_job){.op = k == 2 ? C5_2D_MASK : C5_2D_FILL, .colour = k == 2 ? 0xffffff : i, .alpha = 255, .x = i % 40 * 20, .y = i / 40 * 40, .w = size[k][0], .h = size[k][1],
+                                   .dst = {.buffer = 1, .stride = W * 4, .width = W, .height = H}, .src = {.buffer = 2, .stride = W, .width = W, .height = H, .format = C5_2D_A8}, .src_x = i % 60 * 12};
+    }
+    double start = now(), submitting = 0;
+    for (int n = 0; n < 50; n++) {
+      struct c5_2d_submit submit = {0};
+      const double a = now();
+      for (int i = 0; i < 320; i += 32) {
+        submit = (struct c5_2d_submit){.jobs = (uintptr_t)&jobs[i], .count = 32};
+        if (ioctl(device, C5_2D_IOC_SUBMIT, &submit)) return perror(many[k]);
+      }
+      submitting += now() - a;
+      ioctl(device, C5_2D_IOC_WAIT, &submit.fence);
+    }
+    printf("%-24s %6.2f ms, %.2f of them the processor's\n", many[k], (now() - start) / 50, submitting / 50);
+  }
   for (int k = 0; k < 4; k++) {
     static const char *scaled[] = {"320x200 enlarged", "320x200 smoothly", "video 640x360", "video 1280x720"};
     static const int from[][2] = {{320, 200}, {320, 200}, {640, 360}, {1280, 720}};
@@ -529,6 +581,6 @@ int main(int argc, char **argv) {
   if (quick) return try_all(1, 100) || try_scaling(1, 100);
   if (try_wrong_ones() || try_all(60, 300)) return 1;
   printf("mixed colours are at most %d of 255 off, the screen's memory is %u bytes\n", tolerance_seen, info.screen_size);
-  if (try_scaling(80, 300) || try_order() || try_beside(300) || try_memory() || try_spare(&info)) return 1;
+  if (try_scaling(80, 300) || try_order() || try_mixed() || try_beside(300) || try_memory() || try_spare(&info)) return 1;
   return 0;
 }
